@@ -6,5 +6,10 @@ allowBuilds:
   esbuild: true
   workerd: true
 
+# @cloudflare/vitest-plugin@1.1.2 depends on zod@4.4.3 exactly. This keeps
+# that vulnerable copy out of the lockfile without upgrading the plugin.
+overrides:
+  zod: ^4.6.7
+
 updateNotifier: false
 storeDir: ".pnpm-store"
