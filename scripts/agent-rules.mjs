@@ -109,7 +109,7 @@ export async function creativeProvenanceViolations(root) {
 }
 
 // Root agent instructions stay small; anything enforceable belongs in code.
-export const AGENT_INSTRUCTIONS_BYTE_BUDGET = 4000;
+export const AGENT_INSTRUCTIONS_BYTE_BUDGET = 1000;
 const REPOSITORY_PATH = /`([A-Za-z0-9_.-]+\/[A-Za-z0-9_./*-]+)`/gu;
 
 /** AGENTS.md must fit its budget and every backticked repository path in it must exist. */

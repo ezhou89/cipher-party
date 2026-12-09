@@ -1,0 +1,681 @@
+From 9d5cec9b332f9f436a515e73d7bd3c62039e557e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 19:03:42 +0000
+Subject: [PATCH] Reject clues that match an unrevealed board label
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A submit_clue whose word matches the label of any face-down card is now
+rejected by game-core with no state change. Matching is case-insensitive,
+after NFC normalization, and treats ’ and ' as equal; labels of revealed
+cards remain allowed.
+
+The worker returns the new command error code clue_matches_board, the web
+app shows the clue-giver a specific message, and the iOS protocol enum,
+board copy and shared fixtures accept the new code. Tests whose fixture
+clues happened to be default-pool words now use a non-pool word.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Q3C2RZ3AEQXxenDQ6GdpwP
+---
+ .../Features/Board/BoardView.swift            |   2 +
+ .../Networking/ProtocolModels.swift           |   1 +
+ .../Fixtures/server-messages.json             |  10 ++
+ apps/web/src/features/game/GameView.test.tsx  | 149 ++++++++++--------
+ apps/web/src/features/lobby/useRoom.ts        |   2 +
+ apps/worker/src/room/room-session.test.ts     |  45 ++++--
+ apps/worker/src/room/room-session.ts          |  10 ++
+ apps/worker/test/room-durable-object.test.ts  |   4 +-
+ apps/worker/test/room-snapshot.test.ts        |   4 +-
+ .../specs/2026-08-30-cipher-party-design.md   |   1 +
+ .../2026-09-13-ios-online-client-design.md    |   3 +-
+ e2e/connected-classic.spec.ts                 |   2 +-
+ packages/game-core/src/reducer.test.ts        |  78 +++++++++
+ packages/game-core/src/reducer.ts             |  21 +++
+ .../fixtures/ios/server-messages.json         |  10 ++
+ packages/protocol/src/ios-fixtures.test.ts    |   1 +
+ packages/protocol/src/transport.ts            |   1 +
+ 17 files changed, 258 insertions(+), 86 deletions(-)
+
+diff --git a/apps/ios/CipherParty/Features/Board/BoardView.swift b/apps/ios/CipherParty/Features/Board/BoardView.swift
+index 1d8f521..86c7611 100644
+--- a/apps/ios/CipherParty/Features/Board/BoardView.swift
++++ b/apps/ios/CipherParty/Features/Board/BoardView.swift
+@@ -425,6 +425,8 @@ enum BoardActionErrorPresentation {
+             return "The room is locked and cannot accept that action."
+         case .roomFull:
+             return "The room is full and cannot accept that action."
++        case .clueMatchesBoard:
++            return "That clue is one of the words still face-down on the board. Choose a different clue."
+         }
+     }
+ }
+diff --git a/apps/ios/CipherParty/Networking/ProtocolModels.swift b/apps/ios/CipherParty/Networking/ProtocolModels.swift
+index fcb2ddb..caea405 100644
+--- a/apps/ios/CipherParty/Networking/ProtocolModels.swift
++++ b/apps/ios/CipherParty/Networking/ProtocolModels.swift
+@@ -1506,6 +1506,7 @@ enum CommandErrorCode: String, CaseIterable, Equatable, Hashable, Sendable, Stri
+     case storageFailed = "storage_failed"
+     case roomLocked = "room_locked"
+     case roomFull = "room_full"
++    case clueMatchesBoard = "clue_matches_board"
+ 
+     static let protocolField = "code"
+ }
+diff --git a/apps/ios/CipherPartyTests/Fixtures/server-messages.json b/apps/ios/CipherPartyTests/Fixtures/server-messages.json
+index 74a0b6b..58c808e 100644
+--- a/apps/ios/CipherPartyTests/Fixtures/server-messages.json
++++ b/apps/ios/CipherPartyTests/Fixtures/server-messages.json
+@@ -77,6 +77,16 @@
+       "message": "Room is full"
+     }
+   },
++  {
++    "type": "command_result",
++    "commandId": "20000000-0000-4000-8000-000000000009",
++    "result": {
++      "ok": false,
++      "revision": 22,
++      "code": "clue_matches_board",
++      "message": "Clue matches a card that is still face-down on the board"
++    }
++  },
+   {
+     "type": "error",
+     "code": "invalid_message",
+diff --git a/apps/web/src/features/game/GameView.test.tsx b/apps/web/src/features/game/GameView.test.tsx
+index 7fa9fb0..6490559 100644
+--- a/apps/web/src/features/game/GameView.test.tsx
++++ b/apps/web/src/features/game/GameView.test.tsx
+@@ -2518,79 +2518,90 @@ describe("ConfirmDialog committed listener lifecycle", () => {
+ });
+ 
+ describe("GameView route integration and responsive contract", () => {
+-  it("keeps rejected clue inputs and focuses useRoom's local public server-error copy", async () => {
+-    const credentials: SeatCredentials = {
+-      code: "ABC123",
+-      playerId: "red-clue",
+-      seatToken: "durable-seat-token".padEnd(43, "x"),
+-      hostToken: "durable-host-token".padEnd(43, "x"),
+-    };
+-    const store: SeatStore = {
+-      get: async () => credentials,
+-      put: async () => {},
+-      delete: async () => {},
+-    };
+-    const socket = new FakeGameRoomSocket({
+-      connection: "open",
+-      projection: projection({
+-        role: "clue-giver",
+-        board: { phase: "clue", clue: null, guessesRemaining: 0 },
+-        permissions: { submitClue: true },
+-      }),
+-      lastResult: null,
+-    });
+-    const router = createMemoryRouter(
+-      createAppRoutes({ seatStore: store, createRoomSocket: () => socket }),
+-      { initialEntries: ["/room/ABC123"] },
+-    );
+-    render(<App router={router} />);
+-    const user = userEvent.setup();
++  it.each([
++    {
++      code: "invalid_command" as const,
++      publicCopy: "The room could not understand that action.",
++    },
++    {
++      code: "clue_matches_board" as const,
++      publicCopy:
++        "That clue is one of the words still face-down on the board. Choose a different clue.",
++    },
++  ])(
++    "keeps rejected clue inputs and focuses useRoom's local public copy for $code",
++    async ({ code, publicCopy }) => {
++      const credentials: SeatCredentials = {
++        code: "ABC123",
++        playerId: "red-clue",
++        seatToken: "durable-seat-token".padEnd(43, "x"),
++        hostToken: "durable-host-token".padEnd(43, "x"),
++      };
++      const store: SeatStore = {
++        get: async () => credentials,
++        put: async () => {},
++        delete: async () => {},
++      };
++      const socket = new FakeGameRoomSocket({
++        connection: "open",
++        projection: projection({
++          role: "clue-giver",
++          board: { phase: "clue", clue: null, guessesRemaining: 0 },
++          permissions: { submitClue: true },
++        }),
++        lastResult: null,
++      });
++      const router = createMemoryRouter(
++        createAppRoutes({ seatStore: store, createRoomSocket: () => socket }),
++        { initialEntries: ["/room/ABC123"] },
++      );
++      render(<App router={router} />);
++      const user = userEvent.setup();
+ 
+-    await user.type(await screen.findByLabelText("Clue word"), "Harbor");
+-    await user.type(screen.getByLabelText("Clue count"), "2");
+-    await user.click(screen.getByRole("button", { name: "Submit clue" }));
+-    expect(socket.send).toHaveBeenCalledWith({
+-      type: "submit_clue",
+-      word: "Harbor",
+-      count: 2,
+-    });
++      await user.type(await screen.findByLabelText("Clue word"), "Harbor");
++      await user.type(screen.getByLabelText("Clue count"), "2");
++      await user.click(screen.getByRole("button", { name: "Submit clue" }));
++      expect(socket.send).toHaveBeenCalledWith({
++        type: "submit_clue",
++        word: "Harbor",
++        count: 2,
++      });
+ 
+-    const rejected: CommandResult = {
+-      ok: false,
+-      revision: 13,
+-      code: "invalid_command",
+-      message: "SECRET-SERVER-SENTINEL",
+-    };
+-    socket.emit({
+-      connection: "open",
+-      projection: projection({
+-        role: "clue-giver",
+-        board: { phase: "clue", clue: null, guessesRemaining: 0 },
+-        permissions: { submitClue: true },
+-      }),
+-      lastResult: rejected,
+-    });
+-    socket.emit({
+-      connection: "open",
+-      projection: projection({
+-        role: "clue-giver",
++      const rejected: CommandResult = {
++        ok: false,
+         revision: 13,
+-        board: { phase: "clue", clue: null, guessesRemaining: 0 },
+-        permissions: { submitClue: true },
+-      }),
+-      lastResult: rejected,
+-    });
++        code,
++        message: "SECRET-SERVER-SENTINEL",
++      };
++      socket.emit({
++        connection: "open",
++        projection: projection({
++          role: "clue-giver",
++          board: { phase: "clue", clue: null, guessesRemaining: 0 },
++          permissions: { submitClue: true },
++        }),
++        lastResult: rejected,
++      });
++      socket.emit({
++        connection: "open",
++        projection: projection({
++          role: "clue-giver",
++          revision: 13,
++          board: { phase: "clue", clue: null, guessesRemaining: 0 },
++          permissions: { submitClue: true },
++        }),
++        lastResult: rejected,
++      });
+ 
+-    const alert = await screen.findByRole("alert");
+-    expect(alert).toHaveTextContent(
+-      "The room could not understand that action.",
+-    );
+-    expect(alert).toHaveFocus();
+-    expect(alert).not.toHaveTextContent("SECRET-SERVER-SENTINEL");
+-    expect(screen.getByLabelText("Clue word")).toHaveValue("Harbor");
+-    expect(screen.getByLabelText("Clue count")).toHaveValue(2);
+-    expect(screen.getByText("Connected")).toBeVisible();
+-  });
++      const alert = await screen.findByRole("alert");
++      expect(alert).toHaveTextContent(publicCopy);
++      expect(alert).toHaveFocus();
++      expect(alert).not.toHaveTextContent("SECRET-SERVER-SENTINEL");
++      expect(screen.getByLabelText("Clue word")).toHaveValue("Harbor");
++      expect(screen.getByLabelText("Clue count")).toHaveValue(2);
++      expect(screen.getByText("Connected")).toBeVisible();
++    },
++  );
+ 
+   it("uses a real five-column grid, narrow non-reflow guards, and 44px card/dialog targets", () => {
+     expect(cssRule(".board-grid").style.gridTemplateColumns).toBe(
+diff --git a/apps/web/src/features/lobby/useRoom.ts b/apps/web/src/features/lobby/useRoom.ts
+index ef03f5f..d697525 100644
+--- a/apps/web/src/features/lobby/useRoom.ts
++++ b/apps/web/src/features/lobby/useRoom.ts
+@@ -44,6 +44,8 @@ const COMMAND_ERROR_MESSAGES: Record<CommandErrorCode, string> = {
+   room_locked: "The room is locked to new seats.",
+   room_full:
+     "The room is full, or its remaining capacity is reserved for a possible team elimination.",
++  clue_matches_board:
++    "That clue is one of the words still face-down on the board. Choose a different clue.",
+ };
+ 
+ export interface RoomSocketClient {
+diff --git a/apps/worker/src/room/room-session.test.ts b/apps/worker/src/room/room-session.test.ts
+index eab9c33..9366385 100644
+--- a/apps/worker/src/room/room-session.test.ts
++++ b/apps/worker/src/room/room-session.test.ts
+@@ -187,7 +187,7 @@ async function fourTeamHazardFixture(
+       actor("host"),
+       envelope(session.snapshot().revision, {
+         type: "submit_clue",
+-        word: "Orbit",
++        word: "Zenith",
+         count: 1,
+       }),
+       COMMAND_AT,
+@@ -270,7 +270,7 @@ async function guessingSession(): Promise<RoomSession> {
+   expect(
+     await session.dispatch(
+       activeClue,
+-      envelope(revision, { type: "submit_clue", word: "Orbit", count: 1 }),
++      envelope(revision, { type: "submit_clue", word: "Zenith", count: 1 }),
+       COMMAND_AT,
+     ),
+   ).toEqual({ ok: true, revision: revision + 1 });
+@@ -1249,7 +1249,7 @@ describe("RoomSession authorization", () => {
+       expectError(
+         await session.dispatch(
+           rejectedActor,
+-          envelope(revision, { type: "submit_clue", word: "Orbit", count: 1 }),
++          envelope(revision, { type: "submit_clue", word: "Zenith", count: 1 }),
+           COMMAND_AT,
+         ),
+         "unauthorized",
+@@ -1259,7 +1259,7 @@ describe("RoomSession authorization", () => {
+     expect(
+       await session.dispatch(
+         activeClue,
+-        envelope(revision, { type: "submit_clue", word: "Orbit", count: 1 }),
++        envelope(revision, { type: "submit_clue", word: "Zenith", count: 1 }),
+         COMMAND_AT,
+       ),
+     ).toEqual({ ok: true, revision: revision + 1 });
+@@ -1514,6 +1514,29 @@ describe("RoomSession validation, revisions, idempotency, and isolation", () =>
+     expect(session.snapshot().game?.clue?.word).toBe("Café");
+   });
+ 
++  it("rejects a clue matching an unrevealed board label without changing state", async () => {
++    const session = await startedSession();
++    const { activeClue } = actorsForGame(session);
++    const before = session.snapshot();
++    const board = before.game!.board;
++    const label = board.order
++      .map((cardId) => board.cards[cardId]!)
++      .find(
++        (card) => !card.revealed && /^[\p{L}\p{M}\p{N}'’-]+$/u.test(card.label),
++      )!.label;
++    const result = await session.dispatch(
++      activeClue,
++      envelope(before.revision, {
++        type: "submit_clue",
++        word: label.toUpperCase(),
++        count: 1,
++      }),
++      COMMAND_AT,
++    );
++    expectError(result, "clue_matches_board", before.revision);
++    expect(session.snapshot()).toEqual(before);
++  });
++
+   it("rejects command ID reuse with a different parsed payload", async () => {
+     const session = RoomSession.from(configuredState());
+     const id = commandId();
+@@ -1622,7 +1645,7 @@ describe("RoomSession multi-team authorization and transitions", () => {
+         actor("host"),
+         envelope(session.snapshot().revision, {
+           type: "submit_clue",
+-          word: "Orbit",
++          word: "Zenith",
+           count: 1,
+         }),
+         COMMAND_AT,
+@@ -1852,7 +1875,7 @@ describe("RoomSession multi-team authorization and transitions", () => {
+           session.snapshot().game!.board.cards[cardId]!.owner === "hazard",
+       )!;
+     const cases: Array<[RoomActor, ClientCommand]> = [
+-      [actor("host"), { type: "submit_clue", word: "Orbit", count: 1 }],
++      [actor("host"), { type: "submit_clue", word: "Zenith", count: 1 }],
+       [actor("host"), { type: "challenge_clue" }],
+       [actor("red-operative"), { type: "nominate_card", cardId: hazardCardId }],
+       [actor("red-operative"), { type: "clear_nomination" }],
+@@ -1892,7 +1915,7 @@ describe("RoomSession multi-team authorization and transitions", () => {
+           actor(`${currentTeam}-clue`),
+           envelope(session.snapshot().revision, {
+             type: "submit_clue",
+-            word: "Orbit",
++            word: "Zenith",
+             count: 1,
+           }),
+           COMMAND_AT,
+@@ -1919,13 +1942,13 @@ describe("RoomSession game-core integration and public history", () => {
+     expect(
+       await session.dispatch(
+         activeClue,
+-        envelope(revision, { type: "submit_clue", word: "Orbit", count: 2 }),
++        envelope(revision, { type: "submit_clue", word: "Zenith", count: 2 }),
+         COMMAND_AT,
+       ),
+     ).toEqual({ ok: true, revision: ++revision });
+     expect(session.snapshot().game).toMatchObject({
+       phase: "guess",
+-      clue: { word: "Orbit", count: 2 },
++      clue: { word: "Zenith", count: 2 },
+       guessesRemaining: 3,
+     });
+     expect(
+@@ -2036,7 +2059,7 @@ describe("RoomSession game-core integration and public history", () => {
+     expectError(
+       await lobby.dispatch(
+         actor("host"),
+-        envelope(0, { type: "submit_clue", word: "Orbit", count: 1 }),
++        envelope(0, { type: "submit_clue", word: "Zenith", count: 1 }),
+         COMMAND_AT,
+       ),
+       "wrong_phase",
+@@ -2102,7 +2125,7 @@ describe("RoomSession game-core integration and public history", () => {
+     const revision = session.snapshot().revision;
+     await session.dispatch(
+       activeClue,
+-      envelope(revision, { type: "submit_clue", word: "Orbit", count: 1 }),
++      envelope(revision, { type: "submit_clue", word: "Zenith", count: 1 }),
+       COMMAND_AT,
+     );
+     expect(session.snapshot().publicHistory).toHaveLength(100);
+diff --git a/apps/worker/src/room/room-session.ts b/apps/worker/src/room/room-session.ts
+index 5928b33..3e5e039 100644
+--- a/apps/worker/src/room/room-session.ts
++++ b/apps/worker/src/room/room-session.ts
+@@ -603,6 +603,16 @@ function applyGameplayCommand(
+     return { failure: null, event: transition.event };
+   } catch (error) {
+     if (error instanceof GameTransitionError) {
++      if (error.reason === "clue_matches_board") {
++        return {
++          failure: failed(
++            state,
++            "clue_matches_board",
++            "Clue matches a card that is still face-down on the board",
++          ),
++          event: null,
++        };
++      }
+       return {
+         failure: failed(
+           state,
+diff --git a/apps/worker/test/room-durable-object.test.ts b/apps/worker/test/room-durable-object.test.ts
+index 8fbe746..1b47cf3 100644
+--- a/apps/worker/test/room-durable-object.test.ts
++++ b/apps/worker/test/room-durable-object.test.ts
+@@ -236,7 +236,7 @@ async function nominateHazard(
+       hostActor(),
+       envelope(controller.getSnapshot()!.revision, {
+         type: "submit_clue",
+-        word: "Orbit",
++        word: "Zenith",
+         count: 1,
+       }),
+     ),
+@@ -796,7 +796,7 @@ describe("RoomDurableObject persistence", () => {
+         { playerId: "blue-clue", hostAuthority: false },
+         envelope(afterHazard.revision, {
+           type: "submit_clue",
+-          word: "Orbit",
++          word: "Zenith",
+           count: 1,
+         }),
+       ),
+diff --git a/apps/worker/test/room-snapshot.test.ts b/apps/worker/test/room-snapshot.test.ts
+index 10bf271..9c84469 100644
+--- a/apps/worker/test/room-snapshot.test.ts
++++ b/apps/worker/test/room-snapshot.test.ts
+@@ -264,7 +264,7 @@ async function generatedStates(
+   await command(
+     {
+       type: "submit_clue",
+-      word: "Signal",
++      word: "Zenith",
+       count: completion === "targets" ? targets.length : 1,
+     },
+     team === "red" ? "host" : "blue-clue",
+@@ -564,7 +564,7 @@ describe("strict v1/v2 snapshot storage boundary", () => {
+     );
+     state.revision = targets.length + 1;
+     game.phase = "board_complete";
+-    game.clue = { word: "Signal", count: targets.length };
++    game.clue = { word: "Zenith", count: targets.length };
+     game.guessesRemaining = 1;
+     game.winner = game.activeTeam;
+     game.completionReason = "targets";
+diff --git a/docs/superpowers/specs/2026-08-30-cipher-party-design.md b/docs/superpowers/specs/2026-08-30-cipher-party-design.md
+index c947707..573a387 100644
+--- a/docs/superpowers/specs/2026-08-30-cipher-party-design.md
++++ b/docs/superpowers/specs/2026-08-30-cipher-party-design.md
+@@ -124,6 +124,7 @@ The room is server-authoritative. A normal turn has a clue phase followed by a g
+ 
+ - The active clue-giver submits one clue token and an integer count from 1 through the number of unrevealed targets belonging to that team.
+ - A clue token is 1–40 Unicode grapheme clusters after trimming, contains no whitespace, and may contain letters, numbers, apostrophes, or hyphens.
++- A clue token must not match the label of any unrevealed card on the current board. Matching is case-insensitive, after Unicode NFC normalization, and treats ’ and ' as the same character. Labels of revealed cards are allowed. A matching clue is rejected with `clue_matches_board` and changes no state.
+ - The application validates syntax only. It cannot decide whether a semantic relationship is fair.
+ - An opposing clue-giver can challenge a clue. A challenge pauses the timer; the host or co-host either accepts the clue and resumes, or rejects it and ends the active team's turn.
+ - The active team may attempt up to the clue count plus one reveals.
+diff --git a/docs/superpowers/specs/2026-09-13-ios-online-client-design.md b/docs/superpowers/specs/2026-09-13-ios-online-client-design.md
+index 2ded25b..4172b24 100644
+--- a/docs/superpowers/specs/2026-09-13-ios-online-client-design.md
++++ b/docs/superpowers/specs/2026-09-13-ios-online-client-design.md
+@@ -154,7 +154,8 @@ decodes these server messages:
+ 
+ - `projection` — complete role-safe `ClientProjection` replacement.
+ - `command_result` — success or an error code such as `stale_revision`,
+-  `unauthorized`, `wrong_phase`, `room_locked`, or `room_full`.
++  `unauthorized`, `wrong_phase`, `room_locked`, `room_full`, or
++  `clue_matches_board`.
+ - `error` — transport/protocol failure such as an expired ticket.
+ 
+ The app allows at most one command awaiting reconciliation per room session,
+diff --git a/e2e/connected-classic.spec.ts b/e2e/connected-classic.spec.ts
+index 67faadc..0fae6ef 100644
+--- a/e2e/connected-classic.spec.ts
++++ b/e2e/connected-classic.spec.ts
+@@ -1733,7 +1733,7 @@ test("five isolated clients complete Connected Classic without hidden-data or du
+     const openingTeam = boardOf(latestProjection(room.host.frames)).activeTeam;
+     expect(redTargets.length).toBe(openingTeam === "red" ? 9 : 8);
+     if (openingTeam === "blue") {
+-      await submitClue(room.blueClueGiver, "Compass", 1);
++      await submitClue(room.blueClueGiver, "Zenith", 1);
+       await endTurn(room.blueOperative);
+       await waitForProjection(
+         room.host.frames,
+diff --git a/packages/game-core/src/reducer.test.ts b/packages/game-core/src/reducer.test.ts
+index b7256d3..3762066 100644
+--- a/packages/game-core/src/reducer.test.ts
++++ b/packages/game-core/src/reducer.test.ts
+@@ -941,6 +941,84 @@ describe("Classic game reducer", () => {
+       );
+     });
+ 
++    describe("clues matching board labels", () => {
++      function withLabels(
++        board: ClassicBoard,
++        labels: Partial<Record<CardId, string>>,
++      ): ClassicBoard {
++        const cards: Record<CardId, BoardCard> = Object.assign(
++          Object.create(null),
++          board.cards,
++        );
++        for (const [cardId, label] of Object.entries(labels)) {
++          cards[cardId] = { ...cards[cardId]!, label: label! };
++        }
++        return { ...board, cards };
++      }
++
++      const labelledBoard = () =>
++        withLabels(fixedBoard(), {
++          "red-1": "Apple",
++          "blue-1": "Café",
++          "neutral-1": "Rock’n’roll",
++          "hazard-1": "Ember",
++        });
++
++      it.each([
++        ["exact label of an own card", "Apple"],
++        ["different case", "aPPLE"],
++        ["opponent card", "CAFÉ"],
++        ["decomposed Unicode form", "Cafe\u0301"],
++        ["straight apostrophes for typographic ones", "rock'n'roll"],
++        ["hazard card", "ember"],
++      ])("rejects a clue matching an unrevealed card: %s", (_name, word) => {
++        expectTransitionError(
++          createClassicGame(labelledBoard()),
++          { type: "submit_clue", teamId: "red", word, count: 1 },
++          "clue_matches_board",
++        );
++      });
++
++      it("treats typographic and straight apostrophes in labels as equal", () => {
++        expectTransitionError(
++          createClassicGame(
++            withLabels(fixedBoard(), { "neutral-1": "Rock'n'roll" }),
++          ),
++          {
++            type: "submit_clue",
++            teamId: "red",
++            word: "ROCK’N’ROLL",
++            count: 1,
++          },
++          "clue_matches_board",
++        );
++      });
++
++      it("allows a clue matching the label of a revealed card", () => {
++        const state = createClassicGame(
++          withRevealed(labelledBoard(), "blue-1"),
++        );
++        const next = applyGameAction(state, {
++          type: "submit_clue",
++          teamId: "red",
++          word: "café",
++          count: 1,
++        });
++        expect(next.phase).toBe("guess");
++        expect(next.clue).toEqual({ word: "café", count: 1 });
++      });
++
++      it("allows a clue that only contains a board label", () => {
++        const next = applyGameAction(createClassicGame(labelledBoard()), {
++          type: "submit_clue",
++          teamId: "red",
++          word: "Apples",
++          count: 1,
++        });
++        expect(next.phase).toBe("guess");
++      });
++    });
++
+     it("rejects unknown nomination and confirmation card IDs", () => {
+       const guessed = guessingState();
+       expectTransitionError(
+diff --git a/packages/game-core/src/reducer.ts b/packages/game-core/src/reducer.ts
+index 5775db2..5f91f3f 100644
+--- a/packages/game-core/src/reducer.ts
++++ b/packages/game-core/src/reducer.ts
+@@ -65,6 +65,7 @@ export type GameTransitionErrorReason =
+   | "wrong_phase"
+   | "wrong_team"
+   | "invalid_count"
++  | "clue_matches_board"
+   | "unknown_card"
+   | "missing_nomination"
+   | "nomination_mismatch"
+@@ -245,6 +246,23 @@ function isConfiguredTeam(
+   );
+ }
+ 
++function normalizeClueText(value: string): string {
++  return value
++    .normalize("NFC")
++    .replace(/\u2019/gu, "'")
++    .toLowerCase();
++}
++
++function clueMatchesUnrevealedCard(
++  state: ClassicGameState,
++  word: string,
++): boolean {
++  const clue = normalizeClueText(word);
++  return Object.values(state.board.cards).some(
++    (card) => !card.revealed && normalizeClueText(card.label) === clue,
++  );
++}
++
+ function applySubmitClue(
+   state: ClassicGameState,
+   action: Extract<GameAction, { type: "submit_clue" }>,
+@@ -259,6 +277,9 @@ function applySubmitClue(
+   ) {
+     throw new GameTransitionError("invalid_count");
+   }
++  if (clueMatchesUnrevealedCard(state, action.word)) {
++    throw new GameTransitionError("clue_matches_board");
++  }
+   return {
+     ...state,
+     phase: "guess",
+diff --git a/packages/protocol/fixtures/ios/server-messages.json b/packages/protocol/fixtures/ios/server-messages.json
+index 74a0b6b..58c808e 100644
+--- a/packages/protocol/fixtures/ios/server-messages.json
++++ b/packages/protocol/fixtures/ios/server-messages.json
+@@ -77,6 +77,16 @@
+       "message": "Room is full"
+     }
+   },
++  {
++    "type": "command_result",
++    "commandId": "20000000-0000-4000-8000-000000000009",
++    "result": {
++      "ok": false,
++      "revision": 22,
++      "code": "clue_matches_board",
++      "message": "Clue matches a card that is still face-down on the board"
++    }
++  },
+   {
+     "type": "error",
+     "code": "invalid_message",
+diff --git a/packages/protocol/src/ios-fixtures.test.ts b/packages/protocol/src/ios-fixtures.test.ts
+index b15dd06..4321445 100644
+--- a/packages/protocol/src/ios-fixtures.test.ts
++++ b/packages/protocol/src/ios-fixtures.test.ts
+@@ -95,6 +95,7 @@ describe("iOS protocol fixtures", () => {
+           "storage_failed",
+           "room_locked",
+           "room_full",
++          "clue_matches_board",
+         ].map((code) =>
+           expect.objectContaining({
+             type: "command_result",
+diff --git a/packages/protocol/src/transport.ts b/packages/protocol/src/transport.ts
+index 582cd66..ad2282d 100644
+--- a/packages/protocol/src/transport.ts
++++ b/packages/protocol/src/transport.ts
+@@ -11,6 +11,7 @@ export const CommandErrorCodeSchema = z.enum([
+   "storage_failed",
+   "room_locked",
+   "room_full",
++  "clue_matches_board",
+ ]);
+ 
+ export const CommandResultSchema = z.discriminatedUnion("ok", [
+-- 
+2.43.0
+

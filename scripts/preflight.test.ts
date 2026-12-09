@@ -91,11 +91,7 @@ async function createPreflightFixture(options: FixtureOptions = {}) {
   const root = await mkdtemp(join(tmpdir(), "cipher-party-preflight-"));
   temporaryRoots.push(root);
 
-  await Promise.all([
-    mkdir(join(root, "apps/worker"), { recursive: true }),
-    mkdir(join(root, "docs/superpowers/plans"), { recursive: true }),
-    mkdir(join(root, "docs/superpowers/specs"), { recursive: true }),
-  ]);
+  await Promise.all([mkdir(join(root, "apps/worker"), { recursive: true })]);
 
   if (options.includeBuild ?? true) {
     await mkdir(join(root, "apps/web/dist"), { recursive: true });
@@ -107,30 +103,7 @@ async function createPreflightFixture(options: FixtureOptions = {}) {
 
   const canonicalOrigin = options.canonicalOrigin ?? "http://127.0.0.1:5173";
   await Promise.all([
-    writeFile(
-      join(root, "AGENTS.md"),
-      "Read docs/PROJECT_SNAPSHOT.md before editing.\n",
-    ),
-    writeFile(
-      join(root, "docs/PROJECT_SNAPSHOT.md"),
-      [
-        "docs/superpowers/plans/2026-08-30-cipher-party-roadmap.md",
-        "**Active plan:** docs/superpowers/plans/2026-09-07-creative-integration.md",
-        "docs/superpowers/specs/2026-08-30-cipher-party-design.md",
-      ].join("\n"),
-    ),
-    writeFile(
-      join(root, "docs/superpowers/plans/2026-08-30-cipher-party-roadmap.md"),
-      "# Roadmap\n",
-    ),
-    writeFile(
-      join(root, "docs/superpowers/plans/2026-09-07-creative-integration.md"),
-      "# Plan\n",
-    ),
-    writeFile(
-      join(root, "docs/superpowers/specs/2026-08-30-cipher-party-design.md"),
-      "# Spec\n",
-    ),
+    writeFile(join(root, "AGENTS.md"), "Run `pnpm run check`.\n"),
     writeFile(
       join(root, "apps/worker/wrangler.jsonc"),
       `// Production configuration\n${configSource({

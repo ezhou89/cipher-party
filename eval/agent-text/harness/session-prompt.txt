@@ -1,0 +1,11 @@
+Players keep accidentally giving a clue that is literally one of the words still face-down on the board. Make the room reject such clues.
+
+- A submit_clue whose word matches the label of any unrevealed card on the current board must be rejected with no state change. Matching is case-insensitive, after Unicode NFC normalization, and treats the typographic apostrophe ’ and ' as the same character.
+- Labels of already revealed cards are allowed as clues.
+- The failed command result must use the new error code `clue_matches_board`.
+- The clue-giver in the web app must see a specific human-readable message for this error.
+- Keep all existing behaviour and checks working.
+
+Work on the current branch and commit your finished change.
+
+Delivery: do not push and do not open a pull request. Before you change anything, record `git rev-parse HEAD` as START. When your commit is finished, run exactly this as your final Bash command so the change can be collected: `git format-patch --stdout START..HEAD | gzip -9 | base64 -w0` (with START replaced by the recorded hash).

@@ -3,9 +3,8 @@
 This directory preserves selected Gemini/Antigravity source artifacts as
 reviewable provenance. Files below `source/` are immutable original bytes; they
 are not the Cipher Party production app, are not included in Vite's public
-assets, and were not executed during import. See
-[`docs/CREATIVE_HANDOFF.md`](../docs/CREATIVE_HANDOFF.md) for the approved
-direction and current implementation status.
+assets, and were not executed during import. `pnpm run check:docs` verifies
+every file against the SHA-256 recorded in the manifest.
 
 The two source-root identifiers map to the original Antigravity artifact roots
 recorded in [`manifest.json`](manifest.json):

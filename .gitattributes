@@ -1,3 +1,2 @@
 creative/source/** whitespace=-trailing-space
-docs/DESIGN_SYSTEM.md whitespace=-trailing-space
-docs/SCAFFOLDING_HANDOFF.md whitespace=-trailing-space
+eval/agent-text/runs/** whitespace=-trailing-space,-blank-at-eof
