@@ -202,7 +202,7 @@ describe("runPreflight", () => {
       expect.objectContaining({ check: "Canonical origin", status: "PASS" }),
       expect.objectContaining({ check: "Static assets", status: "PASS" }),
       expect.objectContaining({ check: "Milestone bindings", status: "PASS" }),
-      expect.objectContaining({ check: "Project documents", status: "PASS" }),
+      expect.objectContaining({ check: "Agent instructions", status: "PASS" }),
       expect.objectContaining({ check: "Room expiry", status: "PASS" }),
     ]);
     expect(result.at(-1)?.detail).toBe(
@@ -464,14 +464,12 @@ describe("runPreflight", () => {
     );
   });
 
-  it("fails when canonical documents fail their existing verifier", async () => {
+  it("fails when agent instructions reference a missing path", async () => {
     const root = await createPreflightFixture();
-    await rm(
-      join(root, "docs/superpowers/specs/2026-08-30-cipher-party-design.md"),
-    );
+    await writeFile(join(root, "AGENTS.md"), "Read `docs/missing.md`.\n");
     const { run } = fixturePreflight();
 
-    await expect(run(root, "v22.0.0")).rejects.toThrow("Project documents");
+    await expect(run(root, "v22.0.0")).rejects.toThrow("Agent instructions");
   });
 
   it.each([

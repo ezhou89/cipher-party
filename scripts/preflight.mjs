@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 
 import { parse, printParseErrorCode } from "jsonc-parser";
 
-import { verifyProjectDocs } from "./check-project-docs.mjs";
+import { agentInstructionViolations } from "./agent-rules.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -420,9 +420,10 @@ export function createPreflight({
     await runCheck(results, "Milestone bindings", () =>
       verifyMilestoneBindings(requireConfigSnapshot()),
     );
-    await runCheck(results, "Project documents", async () => {
-      await verifyProjectDocs(root);
-      return "canonical context verified";
+    await runCheck(results, "Agent instructions", async () => {
+      const violations = await agentInstructionViolations(root);
+      if (violations.length > 0) throw new Error(violations.join("; "));
+      return "budget and references verified";
     });
     await runCheck(results, "Room expiry", () =>
       verifyRoomExpiryCoverage(root, runExpiryTestProcess),
