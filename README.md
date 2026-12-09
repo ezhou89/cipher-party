@@ -24,5 +24,4 @@ Wrangler authentication is needed for remote or deployment operations, not the n
 See [Local development](docs/runbooks/local-development.md) for the reproducible
 setup and [Connected Classic playtest](docs/runbooks/connected-classic-playtest.md)
 for the pending four-human exit gate. The preserved Gemini/Antigravity source
-is indexed in the [creative archive](creative/README.md), with scope and status
-in the [creative handoff](docs/CREATIVE_HANDOFF.md).
+is indexed in the [creative archive](creative/README.md).

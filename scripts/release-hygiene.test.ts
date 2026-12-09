@@ -29,6 +29,17 @@ describe("release hygiene", () => {
     );
   });
 
+  it("builds the web bundle before the local browser suite", async () => {
+    const { default: config } = (await import(
+      `${pathToFileURL(resolve(root, "playwright.config.ts")).href}?release-hygiene`
+    )) as { default: { globalSetup?: string } };
+
+    expect(config.globalSetup).toBe("./e2e/global-setup.ts");
+    await expect(
+      access(resolve(root, "e2e/global-setup.ts")),
+    ).resolves.toBeUndefined();
+  });
+
   it("uses a dedicated artifact-free public staging configuration", async () => {
     const configPath = resolve(root, "playwright.staging.config.ts");
     await expect(access(configPath)).resolves.toBeUndefined();

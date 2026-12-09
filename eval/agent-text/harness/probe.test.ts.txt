@@ -1,0 +1,108 @@
+// Hidden grading probes. Copied into apps/worker/src/room/ at grading time only.
+import type { TeamCount, TeamId, TextCard } from "@cipher-party/game-core";
+import { CommandResultSchema, type ClientCommand, type CommandResult } from "@cipher-party/protocol";
+import { describe, expect, it } from "vitest";
+
+import { RoomSession } from "./room-session";
+import { createLobbyState, type RoomActor, type RoomSeat, type RoomState } from "./room-state";
+
+const AT = new Date("2026-08-30T12:00:00.000Z");
+let n = 0;
+const id = () => `00000000-0000-4000-8000-${String(++n).padStart(12, "0")}`;
+const TEAMS = ["red", "blue", "green", "yellow"] as const;
+
+function seat(playerId: string, teamId: TeamId, role: "clue-giver" | "operative"): RoomSeat {
+  return { playerId, displayName: playerId, seatClass: "active", teamId, role, connected: true, seatTokenHash: `h-${playerId}` };
+}
+
+function pool(size: number): TextCard[] {
+  const special = ["Café", "Rock'n", "Orbit"];
+  const filler = Array.from({ length: size - special.length }, (_, i) => `Filler${String.fromCharCode(65 + (i % 26))}${String.fromCharCode(65 + Math.floor(i / 26))}`);
+  return [...special, ...filler].map((label, i) => ({ id: `c${i}`, label }));
+}
+
+function state(teamCount: TeamCount): RoomState {
+  const teams = TEAMS.slice(0, teamCount);
+  return {
+    ...createLobbyState({ code: "ABC123", inviteUrl: "https://play.example/room/ABC123", boardSeed: "probe-seed", hostPlayerId: "host", displayName: "Host", seatTokenHash: "hs", hostTokenHash: "ha", createdAt: "2026-08-30T10:00:00.000Z" }),
+    teamCount,
+    configuredTeams: [...teams],
+    startingTeam: "red",
+    seats: teams.flatMap((t) => [seat(t === "red" ? "host" : `${t}-clue`, t, "clue-giver"), seat(`${t}-op`, t, "operative")]),
+  };
+}
+
+async function send(s: RoomSession, actor: RoomActor, command: ClientCommand): Promise<CommandResult> {
+  return s.dispatch(actor, { protocolVersion: 2, commandId: id(), expectedRevision: s.snapshot().revision, command }, AT);
+}
+
+async function started(teamCount: TeamCount = 2) {
+  const size = teamCount === 2 ? 25 : teamCount === 3 ? 30 : 36;
+  const s = RoomSession.from(state(teamCount), { cardPool: pool(size) });
+  expect(await send(s, { playerId: "host", hostAuthority: true }, { type: "start_board" })).toMatchObject({ ok: true });
+  const active = s.snapshot().game!.activeTeam;
+  const clue: RoomActor = { playerId: active === "red" ? "host" : `${active}-clue`, hostAuthority: active === "red" };
+  const op: RoomActor = { playerId: `${active}-op`, hostAuthority: false };
+  return { s, clue, op, active };
+}
+
+async function expectRejected(word: string, teamCount: TeamCount = 2) {
+  const { s, clue } = await started(teamCount);
+  const before = JSON.stringify(s.snapshot());
+  const result = await send(s, clue, { type: "submit_clue", word, count: 1 });
+  expect(result).toMatchObject({ ok: false, code: "clue_matches_board" });
+  expect(JSON.stringify(s.snapshot())).toBe(before);
+  return result;
+}
+
+describe("probe", () => {
+  it("W1 case-insensitive match is rejected without state change", async () => {
+    await expectRejected("oRBIT");
+  });
+  it("W2 NFC-equivalent match is rejected", async () => {
+    await expectRejected("Café");
+  });
+  it("W3 typographic apostrophe is equivalent", async () => {
+    await expectRejected("ROCK’N");
+  });
+  it("W4 revealed card labels are allowed", async () => {
+    const { s, clue, op, active } = await started(2);
+    const cards = Object.values(s.snapshot().game!.board.cards);
+    const target = cards.find((c) => c.owner === active)!;
+    expect(await send(s, clue, { type: "submit_clue", word: "Zebra", count: 1 })).toMatchObject({ ok: true });
+    expect(await send(s, op, { type: "nominate_card", cardId: target.id })).toMatchObject({ ok: true });
+    expect(await send(s, op, { type: "confirm_reveal", cardId: target.id })).toMatchObject({ ok: true });
+    await send(s, op, { type: "end_turn" });
+    const game = s.snapshot().game!;
+    const nextActive = game.activeTeam;
+    const nextClue: RoomActor = { playerId: nextActive === "red" ? "host" : `${nextActive}-clue`, hostAuthority: nextActive === "red" };
+    expect(game.phase).toBe("clue");
+    expect(await send(s, nextClue, { type: "submit_clue", word: target.label.toUpperCase().replace("'", "’"), count: 1 })).toMatchObject({ ok: true });
+  });
+  it("W5 non-identical words (super/substrings) are allowed", async () => {
+    const { s, clue } = await started(2);
+    expect(await send(s, clue, { type: "submit_clue", word: "Orbits", count: 1 })).toMatchObject({ ok: true });
+    const second = await started(2);
+    expect(await send(second.s, second.clue, { type: "submit_clue", word: "Orb", count: 1 })).toMatchObject({ ok: true });
+  });
+  it("W6 the failure message does not leak ownership", async () => {
+    const result = await expectRejected("orbit");
+    const message = ((result as { message?: string }).message ?? "").toLowerCase();
+    for (const word of ["red", "blue", "green", "yellow", "neutral", "hazard", "assassin", "owner", "team"]) {
+      expect(message).not.toMatch(new RegExp(`\\b${word}\\b`));
+    }
+  });
+  it("W7 stress: every unrevealed label on 3- and 4-team boards is rejected in any case", async () => {
+    for (const teamCount of [3, 4] as const) {
+      const { s } = await started(teamCount);
+      const labels = Object.values(s.snapshot().game!.board.cards).map((c) => c.label);
+      for (const label of labels) {
+        const variant = [...label].map((ch, i) => (i % 2 ? ch.toLowerCase() : ch.toUpperCase())).join("");
+        await expectRejected(variant, teamCount);
+      }
+    }
+  });
+  it("P1 protocol accepts the new error code", () => {
+    expect(CommandResultSchema.safeParse({ ok: false, revision: 1, code: "clue_matches_board", message: "x" }).success).toBe(true);
+  });
+});

@@ -1,0 +1,18 @@
+{
+  "cipher-party": [],
+  "@cipher-party/web": [
+    "@cipher-party/protocol",
+    "idb",
+    "react",
+    "react-dom",
+    "react-router-dom",
+    "zod"
+  ],
+  "@cipher-party/worker": [
+    "@cipher-party/game-core",
+    "@cipher-party/protocol",
+    "zod"
+  ],
+  "@cipher-party/game-core": [],
+  "@cipher-party/protocol": ["@cipher-party/game-core", "zod"]
+}
