@@ -140,3 +140,34 @@ export async function agentInstructionViolations(
   }
   return violations;
 }
+
+const IMAGE_FILE = /\.(png|jpe?g|gif|webp|avif|svg|ico|bmp)$/iu;
+const SHIPPED_ASSET_ROOTS = ["apps/web/src", "apps/web/public"];
+
+/**
+ * Every image the web app ships must be listed in apps/web/asset-provenance.json
+ * with its source and license, so unlicensed franchise art cannot slip in.
+ */
+export async function shippedAssetViolations(root) {
+  const provenance = await readJson(
+    resolve(root, "apps/web/asset-provenance.json"),
+  );
+  const recorded = new Map(
+    provenance.assets.map((asset) => [asset.path, asset]),
+  );
+  const violations = [];
+  for (const assetRoot of SHIPPED_ASSET_ROOTS) {
+    const files = await listFiles(resolve(root, assetRoot)).catch(() => []);
+    for (const file of files) {
+      const path = relative(root, file).split(sep).join("/");
+      if (!IMAGE_FILE.test(path)) continue;
+      const entry = recorded.get(path);
+      if (!entry?.source || !entry?.license) {
+        violations.push(
+          `${path}: shipped image needs a source and license in apps/web/asset-provenance.json`,
+        );
+      }
+    }
+  }
+  return violations;
+}

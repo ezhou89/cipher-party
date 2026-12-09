@@ -4,6 +4,7 @@ import {
   agentInstructionViolations,
   creativeProvenanceViolations,
   productionDependencyViolations,
+  shippedAssetViolations,
 } from "./agent-rules.mjs";
 
 export async function verifyProjectRules(root) {
@@ -14,6 +15,7 @@ export async function verifyProjectRules(root) {
     ...(await agentInstructionViolations(root)),
     ...(await creativeProvenanceViolations(root)),
     ...(await productionDependencyViolations(root, allowlist)),
+    ...(await shippedAssetViolations(root)),
   ];
 }
 
@@ -25,6 +27,6 @@ if (
   for (const violation of violations) console.error(violation);
   if (violations.length > 0) process.exit(1);
   console.log(
-    "Agent instructions, creative provenance, and dependencies verified",
+    "Agent instructions, provenance, dependencies, and shipped assets verified",
   );
 }

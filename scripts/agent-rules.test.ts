@@ -7,6 +7,7 @@ import {
   agentInstructionViolations,
   creativeProvenanceViolations,
   productionDependencyViolations,
+  shippedAssetViolations,
   WORKSPACE_MANIFESTS,
 } from "./agent-rules.mjs";
 
@@ -200,5 +201,34 @@ describe("architecture lint rules", () => {
         'import x from "../../../creative/source/a/b.json";\nexport default x;\n',
       ),
     ).toContain("no-restricted-imports");
+  });
+});
+
+describe("shipped assets", () => {
+  it("have recorded provenance in this repository", async () => {
+    expect(await shippedAssetViolations(root)).toEqual([]);
+  });
+
+  it("reject an image without a source and license", async () => {
+    const directory = await fixture({
+      "apps/web/asset-provenance.json": JSON.stringify({
+        assets: [
+          {
+            path: "apps/web/public/ok.png",
+            source: "original",
+            license: "MIT",
+          },
+          { path: "apps/web/src/half.svg", source: "original" },
+        ],
+      }),
+      "apps/web/public/ok.png": "",
+      "apps/web/src/half.svg": "",
+      "apps/web/src/hero.webp": "",
+      "apps/web/src/notes.txt": "",
+    });
+    expect((await shippedAssetViolations(directory)).sort()).toEqual([
+      "apps/web/src/half.svg: shipped image needs a source and license in apps/web/asset-provenance.json",
+      "apps/web/src/hero.webp: shipped image needs a source and license in apps/web/asset-provenance.json",
+    ]);
   });
 });
